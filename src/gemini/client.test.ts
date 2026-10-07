@@ -15,6 +15,22 @@ function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
+/** ヘッダは即座に返すが、本文読み取りはabortされるまで解決しないResponse風オブジェクト。 */
+function stalledBodyResponse(response: { ok: boolean; status: number }, signal: AbortSignal): Response {
+  const never = () =>
+    new Promise<never>((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    });
+  return { ...response, text: never, json: never } as unknown as Response;
+}
+
+/** 毎回`stalledBodyResponse`を返すfetch。 */
+function stalledBodyFetch(response: { ok: boolean; status: number }) {
+  return vi.fn((_url: string, init?: RequestInit) =>
+    Promise.resolve(stalledBodyResponse(response, init?.signal as AbortSignal)),
+  );
+}
+
 describe("gemini/client: buildGeminiRequestBody", () => {
   test("contents/parts(text+inline_data)とgenerationConfig.responseSchemaを持つ", () => {
     const body = buildGeminiRequestBody("BASE64DATA") as {
@@ -116,6 +132,7 @@ describe("gemini/client: extractTotalsWithGemini", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     const [url, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
     expect(url).toBe(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`);
+    expect(GEMINI_MODEL).toBe("gemini-3.5-flash-lite");
     expect(init.method).toBe("POST");
     expect((init.headers as Record<string, string>)["x-goog-api-key"]).toBe("test-key");
     expect((init.headers as Record<string, string>)["Content-Type"]).toBe("application/json");
@@ -229,18 +246,6 @@ describe("gemini/client: extractTotalsWithGemini", () => {
 // レビュー指摘: ヘッダ受信後にbodyが届かず停止した場合も、タイムアウトで確実に失敗させる
 // (本文読み取りがタイムアウトの対象外だとGeminiレーンが永久に進まなくなる)。
 describe("gemini/client: extractTotalsWithGemini(本文受信のタイムアウト・タイマーリーク)", () => {
-  /** ヘッダは即座に返すが、本文読み取りはabortされるまで解決しないResponse風オブジェクトを返すfetch。 */
-  function stalledBodyFetch(response: { ok: boolean; status: number }) {
-    return vi.fn((_url: string, init?: RequestInit) => {
-      const signal = init?.signal as AbortSignal;
-      const never = () =>
-        new Promise<never>((_resolve, reject) => {
-          signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
-        });
-      return Promise.resolve({ ...response, text: never, json: never } as unknown as Response);
-    });
-  }
-
   test("非2xxでエラー本文が届かない: タイムアウトでhttp-error(statusあり・detailにタイムアウト)", async () => {
     vi.useFakeTimers();
     try {
@@ -436,6 +441,216 @@ describe("gemini/client: extractTotalsWithGemini(detailのサニタイズ・追�
       expect(result).toMatchObject({ ok: false, reason: "http-error", status: 500, detail: "a b c d" });
     } finally {
       errorSpy.mockRestore();
+    }
+  });
+});
+
+// 503(高負荷による一時的な利用不可)のみ1秒待って1回だけ再送する。
+// 429・その他の5xx・通信失敗・タイムアウトは再送しない。
+describe("gemini/client: extractTotalsWithGemini(503の1回リトライ)", () => {
+  function silenceLogs() {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    return () => {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    };
+  }
+
+  function unavailable(): Response {
+    return jsonResponse(503, {
+      error: { code: 503, message: "This model is currently experiencing high demand.", status: "UNAVAILABLE" },
+    });
+  }
+
+  test("503→200: 1000ms待ってから同一リクエストを再送し、成功結果を返す(タイマーを残さない)", async () => {
+    vi.useFakeTimers();
+    const restore = silenceLogs();
+    try {
+      const fetchImpl = vi
+        .fn()
+        .mockResolvedValueOnce(unavailable())
+        .mockResolvedValueOnce(jsonResponse(200, bodyWithText(JSON.stringify([{ total: 246 }, { total: 1055 }]))));
+      const resultPromise = extractTotalsWithGemini("test-key", "BASE64", fetchImpl);
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+
+      const result = await resultPromise;
+      expect(result).toEqual({ ok: true, totals: [246, 1055] });
+      const [url1, init1] = fetchImpl.mock.calls[0] as [string, RequestInit];
+      const [url2, init2] = fetchImpl.mock.calls[1] as [string, RequestInit];
+      expect(url2).toBe(url1);
+      expect(init2.body).toBe(init1.body);
+      expect(init2.headers).toEqual(init1.headers);
+      // 再送は新しいAbortController(独立した20秒タイムアウト)を使う
+      expect(init2.signal).not.toBe(init1.signal);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      restore();
+      vi.useRealTimers();
+    }
+  });
+
+  test("503→503: 再送は1回のみで、http-error(status 503)を返す", async () => {
+    vi.useFakeTimers();
+    const restore = silenceLogs();
+    try {
+      const fetchImpl = vi.fn().mockImplementation(() => Promise.resolve(unavailable()));
+      const resultPromise = extractTotalsWithGemini("test-key", "BASE64", fetchImpl);
+      await vi.advanceTimersByTimeAsync(1000);
+      const result = await resultPromise;
+      expect(result).toMatchObject({ ok: false, reason: "http-error", status: 503 });
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      restore();
+      vi.useRealTimers();
+    }
+  });
+
+  test.each([429, 500])("%iは再送しない", async (status) => {
+    vi.useFakeTimers();
+    const restore = silenceLogs();
+    try {
+      const fetchImpl = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse(status, { error: "x" })));
+      const resultPromise = extractTotalsWithGemini("test-key", "BASE64", fetchImpl);
+      await vi.advanceTimersByTimeAsync(5000);
+      const result = await resultPromise;
+      expect(result).toMatchObject({ ok: false, status });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    } finally {
+      restore();
+      vi.useRealTimers();
+    }
+  });
+
+  test("通信失敗は再送しない", async () => {
+    vi.useFakeTimers();
+    const restore = silenceLogs();
+    try {
+      const fetchImpl = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
+      const resultPromise = extractTotalsWithGemini("test-key", "BASE64", fetchImpl);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(await resultPromise).toMatchObject({ ok: false, reason: "network" });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    } finally {
+      restore();
+      vi.useRealTimers();
+    }
+  });
+
+  test("タイムアウトは再送しない", async () => {
+    vi.useFakeTimers();
+    const restore = silenceLogs();
+    try {
+      const fetchImpl = vi.fn((_url: string, init?: RequestInit) => {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          });
+        });
+      });
+      const resultPromise = extractTotalsWithGemini("test-key", "BASE64", fetchImpl as unknown as typeof fetch);
+      await vi.advanceTimersByTimeAsync(20_000);
+      const result = await resultPromise;
+      expect(result).toMatchObject({ ok: false, reason: "network" });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      restore();
+      vi.useRealTimers();
+    }
+  });
+});
+
+// 503リトライ時の最悪ケース(約41秒): 各試行が独自の20秒タイムアウトを持つことを確認する。
+describe("gemini/client: extractTotalsWithGemini(503リトライと本文受信のタイムアウト)", () => {
+  function silenceLogs() {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    return () => {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    };
+  }
+
+  test("503(本文停止)→503(本文停止): 20秒で中断→1秒待機→再送も20秒で中断し、http-error(503)で終わる(約41秒)", async () => {
+    vi.useFakeTimers();
+    const restore = silenceLogs();
+    try {
+      const fetchImpl = stalledBodyFetch({ ok: false, status: 503 });
+      const resultPromise = extractTotalsWithGemini("test-key", "BASE64", fetchImpl as unknown as typeof fetch);
+
+      await vi.advanceTimersByTimeAsync(20_000);
+      const [, firstInit] = fetchImpl.mock.calls[0] as [string, RequestInit];
+      expect((firstInit.signal as AbortSignal).aborted).toBe(true);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1000); // 再送までの待機(t=21,000ms)
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      const [, secondInit] = fetchImpl.mock.calls[1] as [string, RequestInit];
+      const secondSignal = secondInit.signal as AbortSignal;
+
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(secondSignal.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(secondSignal.aborted).toBe(true);
+
+      const result = await resultPromise;
+      expect(result).toMatchObject({ ok: false, reason: "http-error", status: 503 });
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      restore();
+      vi.useRealTimers();
+    }
+  });
+
+  test("503→200(本文停止): 再送の本文受信がタイムアウトしてnetwork失敗、3回目は送らない", async () => {
+    vi.useFakeTimers();
+    const restore = silenceLogs();
+    try {
+      const fetchImpl = vi
+        .fn((_url: string, _init?: RequestInit): Promise<Response> => Promise.reject(new Error("unexpected")))
+        .mockImplementationOnce(() => Promise.resolve(jsonResponse(503, { error: { status: "UNAVAILABLE" } })))
+        .mockImplementationOnce((_url, init) =>
+          Promise.resolve(stalledBodyResponse({ ok: true, status: 200 }, init?.signal as AbortSignal)),
+        );
+      const resultPromise = extractTotalsWithGemini("test-key", "BASE64", fetchImpl as unknown as typeof fetch);
+      await vi.advanceTimersByTimeAsync(1000 + 20_000);
+      const result = await resultPromise;
+      expect(result).toMatchObject({ ok: false, reason: "network" });
+      if (!result.ok) expect(result.detail).toContain("タイムアウト");
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      restore();
+      vi.useRealTimers();
+    }
+  });
+
+  test("503→429: 再送結果のrate-limitをそのまま返す(再送は1回のみ)", async () => {
+    vi.useFakeTimers();
+    const restore = silenceLogs();
+    try {
+      const fetchImpl = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse(503, { error: { status: "UNAVAILABLE" } }))
+        .mockResolvedValueOnce(jsonResponse(429, { error: { status: "RESOURCE_EXHAUSTED" } }));
+      const resultPromise = extractTotalsWithGemini("test-key", "BASE64", fetchImpl);
+      await vi.advanceTimersByTimeAsync(1000);
+      const result = await resultPromise;
+      expect(result).toMatchObject({ ok: false, reason: "rate-limit", status: 429 });
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      restore();
+      vi.useRealTimers();
     }
   });
 });

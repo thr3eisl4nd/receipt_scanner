@@ -11,16 +11,21 @@ import { MAX_YEN } from "../extract/normalize";
  *   data URLの`data:...;base64,`プレフィックスは含めない)。
  * - 構造化出力: `generationConfig.responseMimeType:"application/json"` +
  *   `responseSchema`(JSON Schemaのサブセット、`type`は小文字)。
- * - モデル: `GEMINI_MODEL`(下記)。無料枠のあるFlash系モデル。命名は頻繁に更新される
- *   領域のため、この定数1箇所を変更するだけで済むようにしている。
+ * - モデル: `GEMINI_MODEL`(下記)。無料枠のあるFlash-Lite系モデル(2026-10-07の実測で
+ *   応答速度・安定性を優先して選定)。命名は頻繁に更新される領域のため、この定数1箇所を
+ *   変更するだけで済むようにしている。
+ * - 503(高負荷による一時的な利用不可)のみ、1秒待って1回だけ再送する。
  */
 
 /**
- * 2026-08時点でGoogle公式ドキュメント(ai.google.dev)のGetting Started/価格ページの
- * 両方が例示・無料枠対象として掲載している最新の安定Flashモデル。將来的にモデルが
+ * 2026-10-07に本番と同じリクエストbodyで実測して選定: `gemini-3.6-flash`は12回中
+ * 503(UNAVAILABLE: high demand)5回・429(クォータ超過)3回、成功時も2.5〜12.7秒だった
+ * のに対し、`gemini-3.5-flash-lite`は3/3回とも約2秒で同一の合計金額を返した。
+ * リクエストは20秒でタイムアウトし、呼び出しは直列化されている(App.tsxの
+ * `geminiLaneRef`)ため、応答速度・安定性を優先する。将来的にモデルが
  * 非推奨化された場合はこの1行だけを更新すればよい。
  */
-export const GEMINI_MODEL = "gemini-3.6-flash";
+export const GEMINI_MODEL = "gemini-3.5-flash-lite";
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 
@@ -29,6 +34,9 @@ const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models
  *  まま固まり、Gemini呼び出しを直列化するpromiseレーン(App.tsxの`geminiLaneRef`)も
  *  以後のジョブへ進めなくなる)。`AbortController`で確実に一定時間後に失敗させる。 */
 const REQUEST_TIMEOUT_MS = 20_000;
+
+/** 503時の再送までの待ち時間。 */
+const RETRY_DELAY_MS = 1000;
 
 /** 内蔵OCR(1写真あたりの領域数上限、`src/ocr/regionDetection.ts`の
  *  `DEFAULT_THRESHOLDS.maxRegions`)と同じ上限を採用する(Codexレビュー指摘:
@@ -207,10 +215,15 @@ function fail(reason: GeminiExtractFailureReason, status?: number, detail?: stri
  * `fetchImpl`はテスト時に差し替え可能(既存`OcrQueueDeps`と同じ依存注入の考え方)。
  *
  * 失敗は原因別に分類する(呼び出し側=App.tsxが通知文言・フォールバックの判断に使う):
- * - `network`: fetch自体が例外(オフライン・DNS失敗等)。
+ * - `network`: fetch自体が例外(オフライン・DNS失敗・タイムアウト等)。
  * - `rate-limit`: HTTP 429(無料枠のレート制限)。
  * - `http-error`: それ以外の非2xx(APIキー不正・モデル利用不可・サーバエラー等)。
  * - `parse-error`: 200だがレスポンスの解釈に失敗、または合計を1件も抽出できなかった。
+ *
+ * HTTP 503(高負荷による一時的な利用不可)のみ、`RETRY_DELAY_MS`待って同一リクエストを
+ * 1回だけ再送し、その結果をそのまま返す。再送は独自の20秒タイムアウトを持つため、
+ * 最悪ケースは約41秒(20秒+1秒+20秒)。直列化レーン側はこれを許容する。
+ * 429・503以外の5xx・通信失敗・タイムアウトは再送しない。
  *
  * いずれの失敗も例外を投げず`{ok:false}`を返す(呼び出し側が確実にフォールバックできる
  * ようにするため。Codexレビュー方針: 呼び出し側でのtry/catch漏れによる「processing:true
@@ -220,6 +233,20 @@ export async function extractTotalsWithGemini(
   apiKey: string,
   base64Jpeg: string,
   fetchImpl: typeof fetch = fetch,
+): Promise<GeminiExtractResult> {
+  const first = await attemptOnce(apiKey, base64Jpeg, fetchImpl);
+  if (first.ok || first.reason !== "http-error" || first.status !== 503) return first;
+
+  console.warn(`Gemini request got 503, retrying once after ${RETRY_DELAY_MS}ms`);
+  await new Promise<void>((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+  return attemptOnce(apiKey, base64Jpeg, fetchImpl);
+}
+
+/** 1回分のリクエスト(独自の`AbortController`・タイムアウトを持つ)。例外を投げない。 */
+async function attemptOnce(
+  apiKey: string,
+  base64Jpeg: string,
+  fetchImpl: typeof fetch,
 ): Promise<GeminiExtractResult> {
   // タイムアウト(Codexレビュー指摘Important#1): `AbortController`で一定時間後に
   // 確実にfetchを中断する。中断による例外も他のネットワーク例外と同様`network`扱いに

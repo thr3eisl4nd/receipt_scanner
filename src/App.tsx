@@ -445,9 +445,14 @@ export default function App() {
    * - 成功: `replacePendingRow`でプレースホルダを1〜N行(1レシート=1行)へ展開する。
    *   結果は必ず`needs-review`(候補1位=AI回答)にする — 誤読を勝手に確定しない
    *   安全設計を内蔵OCRと同じく維持する。
+   *
+   * 世代管理(Codexレビュー指摘High): `jobId`がこの行の現在アクティブなjobでなければ
+   * (キャンセル→再試行で内蔵OCRへ置き換わった等)、結果もフォールバックも適用しない。
+   * `currentPendingRow`(processing:true)だけでは再試行後の行と区別できないため。
    */
-  const runGeminiForRow = async (id: string, file: File) => {
-    if (!currentPendingRow(id)) return;
+  const runGeminiForRow = async (id: string, file: File, jobId: string) => {
+    const currentGeminiRow = () => (activeJobRef.current.get(id) === jobId ? currentPendingRow(id) : undefined);
+    if (!currentGeminiRow()) return;
 
     let thumbnailBlob: Blob | undefined;
     let previewBlob: Blob | undefined;
@@ -466,14 +471,19 @@ export default function App() {
       // 行がprocessing:trueのまま固まるのを防ぐための最終防波堤(Codexレビュー方針、
       // queue.ts全体の防御的コーディングと同じ考え方)。
       console.error("Gemini photo job failed unexpectedly:", err);
-      if (!currentPendingRow(id)) return;
+      if (!currentGeminiRow()) return;
+      invalidateJobForRow(id); // アクティブなGemini jobのみ解放する(直前で確認済み)
       showGeminiFallbackNotice("http-error");
       enqueueForRow(id, { file });
       return;
     }
 
-    const pendingRow = currentPendingRow(id);
-    if (!pendingRow) return; // 待機中に削除・手修正・キャンセルされた
+    const pendingRow = currentGeminiRow();
+    if (!pendingRow) return; // 待機中に削除・手修正・キャンセル(→再試行)された
+    // 以後はこのjobの結果を適用するので登録を解放する。アクティブであることは直前で
+    // 確認済みのため、新しいjobの登録を消すことはない(フォールバック時はenqueueForRowが
+    // 新しいjobIdを登録し直す)。
+    invalidateJobForRow(id);
 
     if (result.kind === "load-error") {
       // 再試行不能なfailureKind(unsupported-format/image-too-large/image-decodeは
@@ -536,10 +546,16 @@ export default function App() {
   /** Gemini呼び出しを1件ずつ直列実行するための単純なpromiseチェーン(`src/ocr/queue.ts`の
    *  `runExclusive`と同じ考え方)。前段のジョブが例外で終わっても後続は必ず実行される。 */
   function chainGeminiJob(id: string, file: File): void {
+    // 内蔵OCR(`enqueueForRow`)と同じく行に新しいjobIdを発行して登録し、キャンセル・
+    // 再試行で置き換えられた古いGemini jobの結果を無視できるようにする。
+    invalidateJobForRow(id);
+    const jobId = crypto.randomUUID();
+    activeJobRef.current.set(id, jobId);
+    jobRowRef.current.set(jobId, id);
     const previous = geminiLaneRef.current;
     const job = previous.then(
-      () => runGeminiForRow(id, file),
-      () => runGeminiForRow(id, file),
+      () => runGeminiForRow(id, file, jobId),
+      () => runGeminiForRow(id, file, jobId),
     );
     geminiLaneRef.current = job.then(
       () => undefined,

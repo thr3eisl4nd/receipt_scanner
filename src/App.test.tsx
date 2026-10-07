@@ -1742,6 +1742,65 @@ describe("App", () => {
       // デコード失敗は内蔵OCRでも同じ結果になるだけなのでフォールバックしない
       expect(enqueueMock).not.toHaveBeenCalled();
     });
+
+    // Codexレビュー指摘(High): Gemini呼び出し中に「すべてキャンセル」→「再試行」で内蔵OCRが
+    // 走り出した後、古いGeminiの結果が遅れて届いても適用しない(内蔵OCRと同じjobIdによる世代管理)。
+    describe("キャンセル→再試行後に遅れて届いた古いGemini結果は無視する", () => {
+      type GeminiOutcome = { kind: "success"; totals: number[] } | { kind: "fallback"; reason: string };
+
+      /** Geminiを保留状態にしたまま キャンセル→再試行 まで進め、保留中の結果を解決する関数を返す。 */
+      async function cancelAndRetryWhileGeminiPending() {
+        let resolveGemini!: (value: GeminiOutcome) => void;
+        runGeminiPhotoJobMock.mockImplementation(
+          () =>
+            new Promise<GeminiOutcome>((resolve) => {
+              resolveGemini = resolve;
+            }),
+        );
+        const utils = render(<App />);
+        enableGemini();
+        const fileInput = utils.container.querySelectorAll('input[type="file"]')[0] as HTMLInputElement;
+        selectFile(fileInput, new File(["dummy"], "receipt.png", { type: "image/png" }));
+        await vi.waitFor(() => expect(runGeminiPhotoJobMock).toHaveBeenCalledTimes(1));
+
+        fireEvent.click(screen.getByRole("button", { name: "すべてキャンセル" }));
+        fireEvent.click(await screen.findByRole("button", { name: "レシート 1を再試行" }));
+        expect(enqueueMock).toHaveBeenCalledTimes(1); // 再試行で内蔵OCRが走り出した
+        const row = utils.container.querySelector(".receipt-row") as HTMLElement;
+        expect(row.className).toContain("is-processing");
+        return { ...utils, resolveGemini };
+      }
+
+      it("成功結果: 行を置き換えず、行も増えない", async () => {
+        const { container, resolveGemini } = await cancelAndRetryWhileGeminiPending();
+        await act(async () => {
+          resolveGemini({ kind: "success", totals: [999] });
+        });
+
+        const rows = container.querySelectorAll(".receipt-row");
+        expect(rows.length).toBe(1);
+        expect(rows[0].className).toContain("is-processing");
+        expect(screen.queryByText("999円")).toBeNull();
+
+        // 再試行で走り出した内蔵OCRの結果は従来通り反映される
+        const [jobId] = enqueueMock.mock.calls[0] as [string, File];
+        act(() => {
+          capturedCb!.onResult(jobId, { amountYen: 555, status: "auto-high", candidates: [], processing: false });
+        });
+        expect(screen.getByRole("button", { name: amountEditLabel("レシート 1") }).textContent).toBe("555円");
+      });
+
+      it("フォールバック結果: 内蔵OCRを重ねてenqueueせず、フォールバック通知も出さない", async () => {
+        const { container, resolveGemini } = await cancelAndRetryWhileGeminiPending();
+        await act(async () => {
+          resolveGemini({ kind: "fallback", reason: "http-error" });
+        });
+
+        expect(enqueueMock).toHaveBeenCalledTimes(1);
+        expect(screen.queryByText(/Gemini呼び出しに失敗したため/)).toBeNull();
+        expect(container.querySelectorAll(".receipt-row").length).toBe(1);
+      });
+    });
   });
 
   /**
