@@ -407,14 +407,22 @@ export default function App() {
 
   /** 6秒後に自動的に消える通知(Codexレビュー方針: 連続フォールバック時に画面を
    *  占有し続けないよう、DiagnosticsCopyButton等の「2秒で消える」パターンより長めに
-   *  取りつつも恒久化はしない)。 */
-  const showGeminiFallbackNotice = (reason: string) => {
+   *  取りつつも恒久化はしない)。診断情報(HTTPステータス・詳細)があれば末尾に併記し、
+   *  読む時間を確保するため15秒表示する。 */
+  const showGeminiFallbackNotice = (reason: string, diagnostics: { status?: number; detail?: string } = {}) => {
     if (geminiNoticeTimeoutRef.current) clearTimeout(geminiNoticeTimeoutRef.current);
-    setGeminiNotice(GEMINI_FALLBACK_MESSAGES[reason] ?? "Gemini読み取りに失敗したため、内蔵OCRで読み取ります");
-    geminiNoticeTimeoutRef.current = setTimeout(() => {
-      geminiNoticeTimeoutRef.current = null;
-      setGeminiNotice(null);
-    }, 6000);
+    const base = GEMINI_FALLBACK_MESSAGES[reason] ?? "Gemini読み取りに失敗したため、内蔵OCRで読み取ります";
+    const { status, detail } = diagnostics;
+    const shortDetail = detail && detail.length > 120 ? `${detail.slice(0, 120)}…` : detail;
+    const parts = [status !== undefined ? `HTTP ${status}` : undefined, shortDetail].filter(Boolean);
+    setGeminiNotice(parts.length > 0 ? `${base}(${parts.join(": ")})` : base);
+    geminiNoticeTimeoutRef.current = setTimeout(
+      () => {
+        geminiNoticeTimeoutRef.current = null;
+        setGeminiNotice(null);
+      },
+      detail ? 15000 : 6000,
+    );
   };
 
   /** 行が現在も「Gemini/OCRの結果待ち(processing:true)」かを最新state基準で判定する。
@@ -481,7 +489,7 @@ export default function App() {
     }
 
     if (result.kind === "fallback") {
-      showGeminiFallbackNotice(result.reason);
+      showGeminiFallbackNotice(result.reason, { status: result.status, detail: result.detail });
       enqueueForRow(id, { file }); // 内蔵OCRへ自動フォールバック(同じ行id・Fileを再利用)
       return;
     }

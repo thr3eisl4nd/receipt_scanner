@@ -1710,6 +1710,26 @@ describe("App", () => {
       expect(amountButton.textContent).toBe("555円");
     });
 
+    it("Gemini呼び出し失敗(HTTPエラー): 通知へHTTPステータスと詳細を併記する", async () => {
+      runGeminiPhotoJobMock.mockResolvedValue({
+        kind: "fallback",
+        reason: "http-error",
+        status: 403,
+        detail: "PERMISSION_DENIED: Method doesn't allow unregistered callers.",
+      });
+      const { container } = render(<App />);
+      enableGemini();
+
+      const fileInput = container.querySelectorAll('input[type="file"]')[0] as HTMLInputElement;
+      selectFile(fileInput, new File(["dummy"], "receipt.png", { type: "image/png" }));
+
+      await vi.waitFor(() => expect(enqueueMock).toHaveBeenCalledTimes(1));
+      const notice = screen.getByRole("alert");
+      expect(notice.textContent).toContain("Gemini呼び出しに失敗したため、内蔵OCRで読み取ります");
+      expect(notice.textContent).toContain("HTTP 403");
+      expect(notice.textContent).toContain("PERMISSION_DENIED: Method doesn't allow unregistered callers.");
+    });
+
     it("Gemini経路での画像デコード失敗: フォールバックせずfailureKind付きでfailed確定する", async () => {
       runGeminiPhotoJobMock.mockResolvedValue({ kind: "load-error", failureKind: "unsupported-format" });
       const { container } = render(<App />);

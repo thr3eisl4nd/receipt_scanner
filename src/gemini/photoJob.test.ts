@@ -57,6 +57,18 @@ describe("gemini/photoJob: runGeminiPhotoJob", () => {
     expect(result).toEqual({ kind: "fallback", reason: "rate-limit" });
   });
 
+  test("Gemini呼び出し失敗: fallbackへ診断情報(status/detail)をそのまま引き継ぐ", async () => {
+    const failure: GeminiExtractResult = {
+      ok: false,
+      reason: "http-error",
+      status: 403,
+      detail: "PERMISSION_DENIED: denied",
+    };
+    const deps = makeDeps({ extractTotalsWithGemini: vi.fn().mockResolvedValue(failure) });
+    const result = await runGeminiPhotoJob(file, "key", { onThumbnail: vi.fn(), onPreview: vi.fn() }, deps);
+    expect(result).toEqual({ kind: "fallback", reason: "http-error", status: 403, detail: "PERMISSION_DENIED: denied" });
+  });
+
   test("サムネイル生成の失敗はbest-effort(Gemini呼び出し自体は継続する)", async () => {
     const success: GeminiExtractResult = { ok: true, totals: [500] };
     const deps = makeDeps({

@@ -124,19 +124,63 @@ describe("gemini/client: extractTotalsWithGemini", () => {
   test("429: rate-limit失敗", async () => {
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(429, { error: "rate limited" }));
     const result = await extractTotalsWithGemini("test-key", "BASE64", fetchImpl);
-    expect(result).toEqual({ ok: false, reason: "rate-limit" });
+    expect(result).toMatchObject({ ok: false, reason: "rate-limit", status: 429 });
   });
 
   test("401/500等の非2xx: http-error失敗", async () => {
     const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(401, { error: "unauthorized" }));
     const result = await extractTotalsWithGemini("bad-key", "BASE64", fetchImpl);
-    expect(result).toEqual({ ok: false, reason: "http-error" });
+    expect(result).toMatchObject({ ok: false, reason: "http-error", status: 401 });
+  });
+
+  // 原因調査用の診断情報(HTTPステータス・Googleのエラーbody)を失敗結果へ載せる。
+  test("403(Google標準のエラーbody): status・detail(error.status/error.message)を返す", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      jsonResponse(403, {
+        error: { code: 403, message: "Method doesn't allow unregistered callers.", status: "PERMISSION_DENIED" },
+      }),
+    );
+    const result = await extractTotalsWithGemini("secret-key-123", "BASE64", fetchImpl);
+    expect(result).toEqual({
+      ok: false,
+      reason: "http-error",
+      status: 403,
+      detail: "PERMISSION_DENIED: Method doesn't allow unregistered callers.",
+    });
+  });
+
+  test("400(JSONでないbody): detailは生テキスト(先頭200文字)", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response("Bad Request: something broke", { status: 400 }));
+    const result = await extractTotalsWithGemini("test-key", "BASE64", fetchImpl);
+    expect(result).toEqual({ ok: false, reason: "http-error", status: 400, detail: "Bad Request: something broke" });
+
+    const longFetch = vi.fn().mockResolvedValue(new Response("x".repeat(500), { status: 400 }));
+    const longResult = await extractTotalsWithGemini("test-key", "BASE64", longFetch);
+    expect(longResult.ok).toBe(false);
+    if (!longResult.ok) expect(longResult.detail?.length).toBeLessThanOrEqual(200);
+  });
+
+  test("失敗時はconsole.errorへstatus・detailを出力し、APIキーは出力しない", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const fetchImpl = vi.fn().mockResolvedValue(
+        jsonResponse(400, { error: { code: 400, message: "API key not valid.", status: "INVALID_ARGUMENT" } }),
+      );
+      await extractTotalsWithGemini("secret-key-123", "BASE64", fetchImpl);
+      expect(errorSpy).toHaveBeenCalled();
+      const logged = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
+      expect(logged).toContain("400");
+      expect(logged).toContain("API key not valid.");
+      expect(logged).not.toContain("secret-key-123");
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   test("fetch自体が例外(オフライン等): network失敗", async () => {
     const fetchImpl = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
     const result = await extractTotalsWithGemini("test-key", "BASE64", fetchImpl);
-    expect(result).toEqual({ ok: false, reason: "network" });
+    expect(result).toEqual({ ok: false, reason: "network", detail: "Failed to fetch" });
   });
 
   test("200だがJSONとして壊れている/解釈できない: parse-error失敗", async () => {
@@ -171,12 +215,227 @@ describe("gemini/client: extractTotalsWithGemini", () => {
       await vi.advanceTimersByTimeAsync(20_000);
       const result = await resultPromise;
 
-      expect(result).toEqual({ ok: false, reason: "network" });
+      expect(result).toMatchObject({ ok: false, reason: "network" });
+      if (!result.ok) expect(result.detail).toContain("タイムアウト");
       // fetchへ渡したAbortSignalが実際にabortされていること
       const [, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
       expect((init.signal as AbortSignal).aborted).toBe(true);
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+// レビュー指摘: ヘッダ受信後にbodyが届かず停止した場合も、タイムアウトで確実に失敗させる
+// (本文読み取りがタイムアウトの対象外だとGeminiレーンが永久に進まなくなる)。
+describe("gemini/client: extractTotalsWithGemini(本文受信のタイムアウト・タイマーリーク)", () => {
+  /** ヘッダは即座に返すが、本文読み取りはabortされるまで解決しないResponse風オブジェクトを返すfetch。 */
+  function stalledBodyFetch(response: { ok: boolean; status: number }) {
+    return vi.fn((_url: string, init?: RequestInit) => {
+      const signal = init?.signal as AbortSignal;
+      const never = () =>
+        new Promise<never>((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        });
+      return Promise.resolve({ ...response, text: never, json: never } as unknown as Response);
+    });
+  }
+
+  test("非2xxでエラー本文が届かない: タイムアウトでhttp-error(statusあり・detailにタイムアウト)", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchImpl = stalledBodyFetch({ ok: false, status: 500 });
+      const resultPromise = extractTotalsWithGemini("test-key", "BASE64", fetchImpl as unknown as typeof fetch);
+      await vi.advanceTimersByTimeAsync(20_001);
+      const result = await resultPromise;
+      expect(result).toMatchObject({ ok: false, reason: "http-error", status: 500 });
+      if (!result.ok) expect(result.detail).toContain("タイムアウト");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("429でエラー本文が届かない: タイムアウトでrate-limit", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchImpl = stalledBodyFetch({ ok: false, status: 429 });
+      const resultPromise = extractTotalsWithGemini("test-key", "BASE64", fetchImpl as unknown as typeof fetch);
+      await vi.advanceTimersByTimeAsync(20_001);
+      const result = await resultPromise;
+      expect(result).toMatchObject({ ok: false, reason: "rate-limit", status: 429 });
+      if (!result.ok) expect(result.detail).toContain("タイムアウト");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("200で本文が届かない: タイムアウトでnetwork失敗(parse-errorではない)", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchImpl = stalledBodyFetch({ ok: true, status: 200 });
+      const resultPromise = extractTotalsWithGemini("test-key", "BASE64", fetchImpl as unknown as typeof fetch);
+      await vi.advanceTimersByTimeAsync(20_001);
+      const result = await resultPromise;
+      expect(result).toMatchObject({ ok: false, reason: "network" });
+      if (!result.ok) expect(result.detail).toContain("タイムアウト");
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("成功・HTTP失敗・通信失敗のいずれもタイマーを残さない", async () => {
+    vi.useFakeTimers();
+    try {
+      const ok = vi.fn().mockResolvedValue(jsonResponse(200, bodyWithText(JSON.stringify([{ total: 800 }]))));
+      expect(await extractTotalsWithGemini("test-key", "BASE64", ok)).toEqual({ ok: true, totals: [800] });
+      expect(vi.getTimerCount()).toBe(0);
+
+      const httpFail = vi.fn().mockResolvedValue(new Response("boom", { status: 500 }));
+      expect(await extractTotalsWithGemini("test-key", "BASE64", httpFail)).toMatchObject({ reason: "http-error" });
+      expect(vi.getTimerCount()).toBe(0);
+
+      const netFail = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
+      expect(await extractTotalsWithGemini("test-key", "BASE64", netFail)).toMatchObject({ reason: "network" });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// レビュー指摘: detailはconsole.error・画面通知へそのまま出るため、APIキーや制御文字を除去してから使う。
+describe("gemini/client: extractTotalsWithGemini(detailのサニタイズ)", () => {
+  const FAKE_KEY = "AIzaFAKEkey_0123456789abcdef+/=";
+
+  async function runCapturingLogs(fetchImpl: typeof fetch) {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await extractTotalsWithGemini(FAKE_KEY, "BASE64", fetchImpl);
+      const logged = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
+      return { result, logged };
+    } finally {
+      errorSpy.mockRestore();
+    }
+  }
+
+  function expectNoKey(text: string | undefined) {
+    expect(text ?? "").not.toContain(FAKE_KEY);
+    expect(text ?? "").not.toContain(encodeURIComponent(FAKE_KEY));
+  }
+
+  test("Google形式のerror.messageに含まれるAPIキーを伏せる", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      jsonResponse(400, { error: { message: `API key ${FAKE_KEY} not valid.`, status: "INVALID_ARGUMENT" } }),
+    );
+    const { result, logged } = await runCapturingLogs(fetchImpl);
+    expect(result).toMatchObject({ ok: false, reason: "http-error", status: 400 });
+    if (!result.ok) {
+      expectNoKey(result.detail);
+      expect(result.detail).toContain("[REDACTED]");
+    }
+    expectNoKey(logged);
+  });
+
+  test("JSONでないbodyに含まれるAPIキー(生・URLエンコード)を伏せる", async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(`bad key=${FAKE_KEY} url=?key=${encodeURIComponent(FAKE_KEY)}`, { status: 400 }),
+      );
+    const { result, logged } = await runCapturingLogs(fetchImpl);
+    expect(result).toMatchObject({ ok: false, reason: "http-error", status: 400 });
+    if (!result.ok) {
+      expectNoKey(result.detail);
+      expect(result.detail).toContain("[REDACTED]");
+    }
+    expectNoKey(logged);
+  });
+
+  test("fetch例外のメッセージに含まれるAPIキーを伏せる", async () => {
+    const fetchImpl = vi.fn().mockRejectedValue(new TypeError(`Failed to fetch with ${FAKE_KEY}`));
+    const { result, logged } = await runCapturingLogs(fetchImpl);
+    expect(result).toMatchObject({ ok: false, reason: "network" });
+    if (!result.ok) {
+      expectNoKey(result.detail);
+      expect(result.detail).toContain("[REDACTED]");
+    }
+    expectNoKey(logged);
+  });
+
+  test("制御文字・改行・bidi文字を含むbodyは1行のdetailになる", async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(new Response("line1\r\nline2\t\u0000x‮evil⁦  end\n", { status: 500 }));
+    const { result } = await runCapturingLogs(fetchImpl);
+    expect(result).toMatchObject({ ok: false, reason: "http-error", status: 500 });
+    if (!result.ok) expect(result.detail).toBe("line1 line2 x evil end");
+  });
+
+  test("200文字の切り詰め位置をまたぐAPIキーも断片を残さない(伏字化は切り詰めより先)", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response("x".repeat(195) + FAKE_KEY + " tail", { status: 400 }));
+    const { result, logged } = await runCapturingLogs(fetchImpl);
+    expect(result).toMatchObject({ ok: false, reason: "http-error", status: 400 });
+    if (!result.ok) {
+      expect(result.detail?.length).toBeLessThanOrEqual(200);
+      expect(result.detail).not.toContain(FAKE_KEY.slice(0, 4));
+    }
+    expect(logged).not.toContain(FAKE_KEY.slice(0, 5));
+  });
+});
+
+// レビュー指摘: 不正なUnicode(孤立サロゲート)を含むキーでもencodeURIComponentの例外で
+// rejectせず、必ず{ok:false}を返す(例外を投げない契約の維持)。
+describe("gemini/client: extractTotalsWithGemini(detailのサニタイズ・追加ケース)", () => {
+  test.each(["http", "network"] as const)("孤立サロゲートを含むキーでも例外にならず伏字化する(%s)", async (kind) => {
+    const badKey = "bad\uD800key";
+    const fetchImpl =
+      kind === "http"
+        ? vi.fn().mockResolvedValue(
+            jsonResponse(400, { error: { message: `API key ${badKey} not valid.`, status: "INVALID_ARGUMENT" } }),
+          )
+        : vi.fn().mockRejectedValue(new TypeError(`Failed to fetch with ${badKey}`));
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await extractTotalsWithGemini(badKey, "BASE64", fetchImpl);
+      expect(result).toMatchObject({ ok: false, reason: kind === "http" ? "http-error" : "network" });
+      if (!result.ok) {
+        expect(result.detail).toContain("[REDACTED]");
+        expect(result.detail).not.toContain("bad");
+      }
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  test("encodeURIComponentで変化しないキー([A-Za-z0-9_-]のみ)も伏字化する", async () => {
+    const plainKey = "AIzaPlainKey_0123-abcdef";
+    const fetchImpl = vi.fn().mockResolvedValue(new Response(`bad key=${plainKey} again ${plainKey}`, { status: 400 }));
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await extractTotalsWithGemini(plainKey, "BASE64", fetchImpl);
+      expect(result).toEqual({
+        ok: false,
+        reason: "http-error",
+        status: 400,
+        detail: "bad key=[REDACTED] again [REDACTED]",
+      });
+      const logged = errorSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
+      expect(logged).not.toContain(plainKey);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  test("ALM(U+061C)・LRM(U+200E)・RLM(U+200F)も空白に置き換える", async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(new Response("a؜b‎c‏d", { status: 500 }));
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const result = await extractTotalsWithGemini("test-key", "BASE64", fetchImpl);
+      expect(result).toMatchObject({ ok: false, reason: "http-error", status: 500, detail: "a b c d" });
+    } finally {
+      errorSpy.mockRestore();
     }
   });
 });

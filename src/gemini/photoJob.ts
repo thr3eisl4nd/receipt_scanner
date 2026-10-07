@@ -64,7 +64,7 @@ export type GeminiPhotoJobCallbacks = {
 export type GeminiPhotoJobResult =
   | { kind: "load-error"; failureKind: FailureKind }
   | { kind: "success"; totals: number[] }
-  | { kind: "fallback"; reason: GeminiExtractFailureReason | "encode-error" };
+  | { kind: "fallback"; reason: GeminiExtractFailureReason | "encode-error"; status?: number; detail?: string };
 
 /**
  * 呼び出し側(App.tsx)の責務: 戻り値`kind`に応じて
@@ -113,7 +113,16 @@ export async function runGeminiPhotoJob(
     }
 
     const result = await deps.extractTotalsWithGemini(apiKey, base64);
-    if (!result.ok) return { kind: "fallback", reason: result.reason };
+    if (!result.ok) {
+      // 診断情報(status/detail)は存在する場合のみ引き継ぐ。
+      const { reason, status, detail } = result;
+      return {
+        kind: "fallback",
+        reason,
+        ...(status !== undefined && { status }),
+        ...(detail !== undefined && { detail }),
+      };
+    }
     return { kind: "success", totals: result.totals };
   } finally {
     // 処理済みcanvasの明示解放(`src/ocr/queue.ts`のreleaseCanvasと同じ方針)。

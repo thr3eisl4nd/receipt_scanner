@@ -128,8 +128,79 @@ export function parseGeminiResponseBody(body: unknown): number[] | null {
 
 export type GeminiExtractSuccess = { ok: true; totals: number[] };
 export type GeminiExtractFailureReason = "network" | "rate-limit" | "http-error" | "parse-error";
-export type GeminiExtractFailure = { ok: false; reason: GeminiExtractFailureReason };
+/** `status`/`detail`は原因調査用の診断情報(HTTPステータス、Googleエラーbody等の要約)。
+ *  APIキーは決して含めない。 */
+export type GeminiExtractFailure = {
+  ok: false;
+  reason: GeminiExtractFailureReason;
+  status?: number;
+  detail?: string;
+};
 export type GeminiExtractResult = GeminiExtractSuccess | GeminiExtractFailure;
+
+const MAX_DETAIL_LENGTH = 200;
+
+/** 任意の文字列をdetailとして使える形にする唯一の入口(レビュー指摘: detailはconsole.error・
+ *  画面通知へそのまま出る)。APIキー(生・URLエンコード)を伏せ、制御文字・bidi/書式文字を
+ *  空白にして1行へ畳む。伏字化は切り詰めより先に行う(切り詰め位置をまたぐキー断片を残さない)。 */
+function redactDetail(raw: string, apiKey: string): string {
+  let text = raw;
+  if (apiKey !== "") {
+    const secrets = new Set([apiKey]);
+    try {
+      secrets.add(encodeURIComponent(apiKey));
+    } catch {
+      // 不正なUnicodeでも生キーの伏字化は維持する(URIErrorで例外を投げない契約を壊さない)
+    }
+    for (const secret of secrets) {
+      text = text.split(secret).join("[REDACTED]");
+    }
+  }
+  return text
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_DETAIL_LENGTH);
+}
+
+/** `redactDetail`の結果が空ならundefined。 */
+function toDetail(raw: string | undefined, apiKey: string): string | undefined {
+  if (raw === undefined) return undefined;
+  const detail = redactDetail(raw, apiKey);
+  return detail === "" ? undefined : detail;
+}
+
+/** 非2xxレスポンスbodyから詳細文字列(未サニタイズ)を作る。Google標準のエラー形式
+ *  (`{"error":{"code","message","status"}}`)なら`"<status>: <message>"`、
+ *  それ以外は生テキスト。読めない場合はundefined。呼び出し側で必ず`toDetail`を通す。 */
+async function readErrorDetail(response: Response): Promise<string | undefined> {
+  let text: string;
+  try {
+    text = await response.text();
+  } catch {
+    return undefined;
+  }
+  try {
+    const error = (JSON.parse(text) as { error?: { message?: unknown; status?: unknown } } | null)?.error;
+    const message = typeof error?.message === "string" ? error.message : undefined;
+    const status = typeof error?.status === "string" ? error.status : undefined;
+    const joined = status && message ? `${status}: ${message}` : (message ?? status);
+    if (joined) return joined;
+  } catch {
+    // JSONでない場合は生テキストを使う
+  }
+  return text;
+}
+
+/** 失敗を返す前に診断情報をconsoleへ出す。`detail`は`toDetail`でサニタイズ済みの値のみを渡す。 */
+function fail(reason: GeminiExtractFailureReason, status?: number, detail?: string): GeminiExtractFailure {
+  console.error(`Gemini request failed: reason=${reason} status=${status ?? "-"} detail=${detail ?? "-"}`);
+  const result: GeminiExtractFailure = { ok: false, reason };
+  if (status !== undefined) result.status = status;
+  if (detail !== undefined) result.detail = detail;
+  return result;
+}
 
 /**
  * Gemini APIへ画像(Base64 JPEG)+プロンプトを送り、レシートごとの合計金額を取得する。
@@ -155,32 +226,51 @@ export async function extractTotalsWithGemini(
   // する(呼び出し側は原因の細分を必要としない。いずれも同じフォールバック経路)。
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeoutDetail = `タイムアウト(${REQUEST_TIMEOUT_MS / 1000}秒)`;
 
-  let response: Response;
+  // タイムアウトはfetchだけでなく本文の読み取りまで覆う(レビュー指摘: ヘッダ受信後に
+  // 本文が届かず停止するとPromiseが永久に未解決となり、Geminiレーンが進まなくなる)。
   try {
-    response = await fetchImpl(`${GEMINI_API_BASE}/${GEMINI_MODEL}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify(buildGeminiRequestBody(base64Jpeg)),
-      signal: controller.signal,
-    });
-  } catch {
-    return { ok: false, reason: "network" };
+    let response: Response;
+    try {
+      response = await fetchImpl(`${GEMINI_API_BASE}/${GEMINI_MODEL}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify(buildGeminiRequestBody(base64Jpeg)),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      // 自前のタイムアウトによる中断か、それ以外の通信エラーかを区別して記録する。
+      const detail = controller.signal.aborted
+        ? timeoutDetail
+        : toDetail(err instanceof Error ? err.message : undefined, apiKey);
+      return fail("network", undefined, detail);
+    }
+
+    if (!response.ok) {
+      const raw = await readErrorDetail(response);
+      // readErrorDetailは読み取り失敗を握りつぶすため、中断されたかはここで判定する。
+      const detail = controller.signal.aborted ? "エラー本文の受信がタイムアウトしました" : toDetail(raw, apiKey);
+      return fail(response.status === 429 ? "rate-limit" : "http-error", response.status, detail);
+    }
+
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      if (controller.signal.aborted) return fail("network", response.status, timeoutDetail);
+      console.error(`Gemini request failed: reason=parse-error status=${response.status} detail=レスポンスがJSONではありません`);
+      return { ok: false, reason: "parse-error" };
+    }
+
+    const totals = parseGeminiResponseBody(body);
+    if (totals === null) {
+      // 200応答の解釈失敗は通知へHTTPステータスを出すと紛らわしいため、ログのみに残す。
+      console.error(`Gemini request failed: reason=parse-error status=${response.status} detail=合計金額を抽出できませんでした`);
+      return { ok: false, reason: "parse-error" };
+    }
+    return { ok: true, totals };
   } finally {
     clearTimeout(timeoutId);
   }
-
-  if (response.status === 429) return { ok: false, reason: "rate-limit" };
-  if (!response.ok) return { ok: false, reason: "http-error" };
-
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch {
-    return { ok: false, reason: "parse-error" };
-  }
-
-  const totals = parseGeminiResponseBody(body);
-  if (totals === null) return { ok: false, reason: "parse-error" };
-  return { ok: true, totals };
 }
