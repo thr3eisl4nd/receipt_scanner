@@ -47,7 +47,7 @@ describe("gemini/photoJob: runGeminiPhotoJob", () => {
     expect(result).toEqual({ kind: "success", totals: [1200, 800] });
     expect(onThumbnail).toHaveBeenCalledTimes(1);
     expect(onPreview).toHaveBeenCalledTimes(1);
-    expect(deps.extractTotalsWithGemini).toHaveBeenCalledWith("key", "BASE64");
+    expect(deps.extractTotalsWithGemini).toHaveBeenCalledWith("key", "BASE64", undefined);
   });
 
   test("Gemini呼び出し失敗(レート制限等): fallbackとreasonを返す", async () => {
@@ -90,5 +90,41 @@ describe("gemini/photoJob: runGeminiPhotoJob", () => {
     const result = await runGeminiPhotoJob(file, "key", { onThumbnail: vi.fn(), onPreview: vi.fn() }, deps);
     expect(result).toEqual({ kind: "fallback", reason: "encode-error" });
     expect(deps.extractTotalsWithGemini).not.toHaveBeenCalled();
+  });
+
+  // Gemini連携の無効化・APIキー削除/変更時の中断(App.tsxから渡されるAbortSignal)。
+  test("signalをextractTotalsWithGeminiへそのまま渡す", async () => {
+    const success: GeminiExtractResult = { ok: true, totals: [500] };
+    const deps = makeDeps({ extractTotalsWithGemini: vi.fn().mockResolvedValue(success) });
+    const controller = new AbortController();
+    await runGeminiPhotoJob(file, "key", { onThumbnail: vi.fn(), onPreview: vi.fn() }, deps, controller.signal);
+    expect(deps.extractTotalsWithGemini).toHaveBeenCalledWith("key", "BASE64", controller.signal);
+  });
+
+  test("画像処理中に中断された場合: 送信直前で止め、extractTotalsWithGeminiを呼ばずfallback(reason:aborted)を返す", async () => {
+    const controller = new AbortController();
+    const deps = makeDeps({
+      // エンコード(=送信直前の最後の重い処理)の間に中断された状況を再現する
+      canvasToJpegBase64: vi.fn(() => {
+        controller.abort();
+        return "BASE64";
+      }),
+    });
+    const result = await runGeminiPhotoJob(
+      file,
+      "key",
+      { onThumbnail: vi.fn(), onPreview: vi.fn() },
+      deps,
+      controller.signal,
+    );
+    expect(result).toEqual({ kind: "fallback", reason: "aborted" });
+    expect(deps.extractTotalsWithGemini).not.toHaveBeenCalled();
+  });
+
+  test("extractTotalsWithGeminiがreason:abortedを返した場合: fallback(reason:aborted)をそのまま返す", async () => {
+    const aborted: GeminiExtractResult = { ok: false, reason: "aborted" };
+    const deps = makeDeps({ extractTotalsWithGemini: vi.fn().mockResolvedValue(aborted) });
+    const result = await runGeminiPhotoJob(file, "key", { onThumbnail: vi.fn(), onPreview: vi.fn() }, deps);
+    expect(result).toEqual({ kind: "fallback", reason: "aborted" });
   });
 });

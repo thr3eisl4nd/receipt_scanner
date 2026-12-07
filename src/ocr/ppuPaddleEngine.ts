@@ -37,8 +37,8 @@ const ORT_WASM_BASE_URL = `${import.meta.env.BASE_URL}ort/`;
  * onnxruntime-web wasmバックエンドのスレッド数上限。
  *
  * `env.wasm.numThreads` はcross-origin isolated(`window.crossOriginIsolated`)な
- * ページでのみ実際にマルチスレッド化される。本サイトは `index.html`/`spike.html`
- * 先頭で読み込む coi-serviceworker(`public/coi-serviceworker.js`)がGitHub Pages
+ * ページでのみ実際にマルチスレッド化される。本サイトは `index.html`(および検証用の
+ * `spike.html`。本番ビルドには含めない)先頭で読み込む coi-serviceworker(`public/coi-serviceworker.js`)がGitHub Pages
  * でもcross-origin isolationを付与するため、対応環境では実際にマルチスレッドで
  * 動作する。
  *

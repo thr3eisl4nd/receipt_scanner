@@ -1633,6 +1633,57 @@ describe("App", () => {
       expect(screen.queryByRole("button", { name: "APIキーを削除" })).toBeNull();
     });
 
+    // 削除に失敗したことを黙っていると、画面上は消えたように見えるのにキーが保存領域へ残り、
+    // 次回起動時に復活する(利用者は「消した」と誤認したまま共有PC等を離れてしまう)。
+    describe("「APIキーを削除」時のlocalStorage削除失敗の通知", () => {
+      it("削除に失敗した場合も画面上のGemini利用は即座に止め、保存済みキーを削除できなかったことをalertで明示する", () => {
+        const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => undefined);
+        // 先行テストが復元せずに残したalertスパイがあるとspyOnはそれを再利用し呼び出し回数が
+        // 持ち越されるため、ここで明示的にリセットしてこのテスト内の呼び出しだけを数える。
+        alertSpy.mockClear();
+        render(<App />);
+        enableGemini("my-secret-key");
+
+        // プライベートブラウジング・ストレージ制限等でremoveItemだけが例外を投げる状況を再現する
+        // (`src/gemini/settings.test.ts`の「localStorageアクセス自体が例外を投げる場合」と同じ考え方)。
+        const removeSpy = vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+          throw new Error("blocked");
+        });
+        try {
+          fireEvent.click(screen.getByRole("button", { name: "APIキーを削除" }));
+        } finally {
+          removeSpy.mockRestore();
+        }
+
+        // 画面上の無効化・送信停止は保存領域の削除結果に関わらず先に行われる
+        expect((screen.getByLabelText("Gemini APIキー") as HTMLInputElement).value).toBe("");
+        const enabledToggle = screen.getByRole("checkbox", { name: /AI読み取り.*(有効|使う)/ }) as HTMLInputElement;
+        expect(enabledToggle.checked).toBe(false);
+        // キーは保存領域に残っている(=このままだと次回起動で復活する)ことを利用者へ伝える
+        expect(localStorage.getItem("receipt-scanner:gemini:apiKey")).toBe("my-secret-key");
+        expect(alertSpy).toHaveBeenCalledTimes(1);
+        expect(alertSpy).toHaveBeenCalledWith(
+          expect.stringContaining("保存済みのGemini設定(APIキーを含む)をこのブラウザから完全には削除できませんでした"),
+        );
+        alertSpy.mockRestore();
+      });
+
+      it("削除に成功した場合はalertを出さない", () => {
+        const alertSpy = vi.spyOn(window, "alert").mockImplementation(() => undefined);
+        // 先行テストが復元せずに残したalertスパイがあるとspyOnはそれを再利用し呼び出し回数が
+        // 持ち越されるため、ここで明示的にリセットしてこのテスト内の呼び出しだけを数える。
+        alertSpy.mockClear();
+        render(<App />);
+        enableGemini("my-secret-key");
+
+        fireEvent.click(screen.getByRole("button", { name: "APIキーを削除" }));
+
+        expect(localStorage.getItem("receipt-scanner:gemini:apiKey")).toBeNull();
+        expect(alertSpy).not.toHaveBeenCalled();
+        alertSpy.mockRestore();
+      });
+    });
+
     // Codexレビュー指摘Important#3: キーを消したのに、後日新しいキーを貼り付けた瞬間
     // 再度オンにし直さなくても有効化される、というオプトインの意図に反する挙動を防ぐ。
     it("有効化した後にAPIキーを空へ変更すると有効フラグも自動的にfalseへ戻り、新しいキーを入れても再度手動で有効化するまでオフのまま", () => {
@@ -1799,6 +1850,117 @@ describe("App", () => {
         expect(enqueueMock).toHaveBeenCalledTimes(1);
         expect(screen.queryByText(/Gemini呼び出しに失敗したため/)).toBeNull();
         expect(container.querySelectorAll(".receipt-row").length).toBe(1);
+      });
+    });
+
+    // セキュリティ修正: 無効化・APIキー削除/変更の時点以降、待機中の写真を旧キーでGoogleへ
+    // 送らない(オプトアウトの意図を即座に尊重する)。送信中のリクエストはAbortSignalで止め、
+    // 止められた行は通知なしで内蔵OCR(端末内処理)へ引き継ぐ。
+    describe("無効化・APIキー削除/変更で待機中・送信中のGemini送信を止める", () => {
+      type GeminiOutcome = { kind: "success"; totals: number[] } | { kind: "fallback"; reason: string };
+
+      /** 2枚投入し、1枚目のGemini呼び出しを保留(signalがabortされるまで未解決)にした状態まで進める。 */
+      async function addTwoPhotosWhileFirstGeminiPending() {
+        runGeminiPhotoJobMock.mockImplementation(
+          (_file: File, _apiKey: string, _callbacks: unknown, _deps: unknown, signal?: AbortSignal) =>
+            new Promise<GeminiOutcome>((resolve) => {
+              signal?.addEventListener("abort", () => resolve({ kind: "fallback", reason: "aborted" }));
+            }),
+        );
+        const utils = render(<App />);
+        enableGemini("old-key");
+        const fileInput = utils.container.querySelectorAll('input[type="file"]')[0] as HTMLInputElement;
+        fireEvent.change(fileInput, {
+          target: {
+            files: [new File(["a"], "a.png", { type: "image/png" }), new File(["b"], "b.png", { type: "image/png" })],
+          },
+        });
+        await vi.waitFor(() => expect(runGeminiPhotoJobMock).toHaveBeenCalledTimes(1));
+        expect(enqueueMock).not.toHaveBeenCalled();
+        const call = runGeminiPhotoJobMock.mock.calls[0] as [File, string, unknown, unknown, AbortSignal | undefined];
+        expect(call[1]).toBe("old-key");
+        const signal = call[4];
+        expect(signal).toBeInstanceOf(AbortSignal);
+        expect(signal!.aborted).toBe(false);
+        return { ...utils, signal: signal! };
+      }
+
+      /** 停止後の共通検証: 送信中は中断、2枚目は送信されず、両行とも通知なしで内蔵OCRへ引き継がれる。 */
+      async function expectStoppedAndHandedOverToBuiltinOcr(container: HTMLElement, signal: AbortSignal) {
+        expect(signal.aborted).toBe(true);
+        await vi.waitFor(() => expect(enqueueMock).toHaveBeenCalledTimes(2));
+        // 旧キーでの新規送信(2枚目)は開始しない
+        expect(runGeminiPhotoJobMock).toHaveBeenCalledTimes(1);
+        // ユーザー自身の操作による中止であり失敗ではないため、フォールバック通知は出さない
+        expect(screen.queryByText(/内蔵OCRで読み取ります/)).toBeNull();
+        // 行はprocessing:trueのまま固まらず、内蔵OCRの結果で従来通り確定できる
+        const rows = container.querySelectorAll(".receipt-row");
+        expect(rows.length).toBe(2);
+        const jobIds = enqueueMock.mock.calls.map((c) => c[0] as string);
+        act(() => {
+          capturedCb!.onResult(jobIds[0], { amountYen: 111, status: "auto-high", candidates: [], processing: false });
+          capturedCb!.onResult(jobIds[1], { amountYen: 222, status: "auto-high", candidates: [], processing: false });
+        });
+        expect(screen.getByRole("button", { name: amountEditLabel("レシート 1") }).textContent).toBe("111円");
+        expect(screen.getByRole("button", { name: amountEditLabel("レシート 2") }).textContent).toBe("222円");
+      }
+
+      it("「APIキーを削除」: 送信中の1枚目を中断し、待機中の2枚目は送信せず、両方を通知なしで内蔵OCRへ引き継ぐ", async () => {
+        const { container, signal } = await addTwoPhotosWhileFirstGeminiPending();
+        fireEvent.click(screen.getByRole("button", { name: "APIキーを削除" }));
+        await expectStoppedAndHandedOverToBuiltinOcr(container, signal);
+      });
+
+      it("有効化トグルをオフ: 送信中の1枚目を中断し、待機中の2枚目は送信せず、両方を通知なしで内蔵OCRへ引き継ぐ", async () => {
+        const { container, signal } = await addTwoPhotosWhileFirstGeminiPending();
+        fireEvent.click(screen.getByRole("checkbox", { name: /AI読み取り.*(有効|使う)/ }));
+        await expectStoppedAndHandedOverToBuiltinOcr(container, signal);
+      });
+
+      it("APIキーを別の値へ変更: 旧キーでの送信を中断し、待機中の2枚目も旧キーでは送信しない", async () => {
+        const { container, signal } = await addTwoPhotosWhileFirstGeminiPending();
+        fireEvent.change(screen.getByLabelText("Gemini APIキー"), { target: { value: "new-key" } });
+        await expectStoppedAndHandedOverToBuiltinOcr(container, signal);
+      });
+
+      it("Gemini呼び出しが中断を無視して成功を返しても、停止後の結果は適用せず内蔵OCRへ引き継ぐ", async () => {
+        let resolveGemini!: (value: GeminiOutcome) => void;
+        runGeminiPhotoJobMock.mockImplementation(
+          () =>
+            new Promise<GeminiOutcome>((resolve) => {
+              resolveGemini = resolve;
+            }),
+        );
+        const { container } = render(<App />);
+        enableGemini();
+        const fileInput = container.querySelectorAll('input[type="file"]')[0] as HTMLInputElement;
+        selectFile(fileInput, new File(["dummy"], "receipt.png", { type: "image/png" }));
+        await vi.waitFor(() => expect(runGeminiPhotoJobMock).toHaveBeenCalledTimes(1));
+
+        fireEvent.click(screen.getByRole("button", { name: "APIキーを削除" }));
+        await act(async () => {
+          resolveGemini({ kind: "success", totals: [999] });
+        });
+
+        expect(screen.queryByText("999円")).toBeNull();
+        expect(enqueueMock).toHaveBeenCalledTimes(1);
+        expect(container.querySelectorAll(".receipt-row").length).toBe(1);
+        expect(screen.queryByText(/内蔵OCRで読み取ります/)).toBeNull();
+      });
+
+      it("停止前に削除された行は、停止後も内蔵OCRへ渡さない(従来の世代管理を維持)", async () => {
+        const { signal } = await addTwoPhotosWhileFirstGeminiPending();
+        // 待機中の2枚目の行を削除してから停止する
+        fireEvent.click(screen.getByRole("button", { name: "レシート 2（2行目）を削除" }));
+        fireEvent.click(screen.getByRole("button", { name: "APIキーを削除" }));
+        expect(signal.aborted).toBe(true);
+        await vi.waitFor(() => expect(enqueueMock).toHaveBeenCalledTimes(1));
+        // 2枚目のGemini job・内蔵OCRいずれも開始しない
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(enqueueMock).toHaveBeenCalledTimes(1);
+        expect(runGeminiPhotoJobMock).toHaveBeenCalledTimes(1);
       });
     });
   });

@@ -40,6 +40,8 @@ const GEMINI_FALLBACK_MESSAGES: Record<string, string> = {
   "http-error": "Gemini呼び出しに失敗したため、内蔵OCRで読み取ります",
   "parse-error": "Geminiの応答を解釈できなかったため、内蔵OCRで読み取ります",
   "encode-error": "画像の変換に失敗したため、内蔵OCRで読み取ります",
+  // "aborted"(ユーザー自身による無効化・APIキー削除/変更での中止)は失敗ではないため
+  // 通知自体を出さない(`runGeminiForRow`参照)。ここには文言を用意しない。
 };
 
 // 初回起動(永続化データが無い)時のデフォルト状態は人1人・初期名「わたし」(設計ドキュメント§14.1)。
@@ -101,6 +103,19 @@ export default function App() {
   // `runExclusive`と同じ考え方)。無料枠のレート制限(RPM)を考慮し、複数写真を
   // 同時追加してもGemini呼び出しは1件ずつ順に送る。
   const geminiLaneRef = useRef<Promise<void>>(Promise.resolve());
+  // セキュリティ修正(無効化・APIキー削除/変更後も待機中の写真が旧キーで送られ続ける問題):
+  // `chainGeminiJob`がレーンへ積むのは取り込み時点のレンダーの`runGeminiForRow`クロージャ
+  // であり、そこから見える`geminiSettings`(state)は古いままになる。そのため
+  // - `geminiSettingsRef`: 設定変更ハンドラ内で(再レンダーを待たず)同期的に更新する
+  //   最新設定。送信可否の判定・送信に使うAPIキーは必ずここから読む。
+  // - `geminiEpochRef`: 「オプトアウト相当の設定変更(キーの値が変わった・無効化された)」の
+  //   たびに進める世代。ジョブは登録時の世代を捕捉し、実行開始時に一致しなければ送らない
+  //   (一度無効化→すぐ再有効化、のように最新設定だけ見ると区別できない場合も止めるため)。
+  // - `geminiAbortControllersRef`: 送信中ジョブの`AbortController`。世代を進める際に
+  //   全てabortし、fetch・503再送待ちを即座に中断する。
+  const geminiSettingsRef = useRef(geminiSettings);
+  const geminiEpochRef = useRef(0);
+  const geminiAbortControllersRef = useRef(new Set<AbortController>());
   const seenFiles = useRef(new Set<string>());
   // アンマウント時のクリーンアップ(サムネイルURL解放)用に最新のrowsを参照できるようにする。
   const rowsRef = useRef(state.rows);
@@ -330,9 +345,16 @@ export default function App() {
   }, []);
 
   // task-26: アンマウント時、Geminiフォールバック通知の自動消去タイマーを残さない。
+  // あわせて、送信中・待機中のGemini送信も止める(画面が無くなった後にAPIキー付きの
+  // リクエストを送り続ける理由が無いため)。世代を進めるので、レーンに残った待機中ジョブも
+  // 実行開始時の確認で送信せずに終わる。
   useEffect(() => {
+    const controllers = geminiAbortControllersRef.current;
     return () => {
       if (geminiNoticeTimeoutRef.current) clearTimeout(geminiNoticeTimeoutRef.current);
+      geminiEpochRef.current += 1;
+      for (const controller of controllers) controller.abort();
+      controllers.clear();
     };
   }, []);
 
@@ -383,26 +405,67 @@ export default function App() {
   // 戻す。戻さないと「キーを削除した(=オプトアウトの意図)のに、後日新しいキーを
   // 貼り付けた瞬間、再度オンにし直さなくてもGeminiが有効化される」という、
   // オプトインの意図に反する挙動になる。
+  //
+  // 設定の更新は必ず`applyGeminiSettings`を通す(下記参照)。
   const onGeminiApiKeyChange = (raw: string) => {
     const apiKey = raw.trim();
-    setGeminiSettings((s) => ({ apiKey, enabled: apiKey !== "" && s.enabled }));
+    const prev = geminiSettingsRef.current;
+    applyGeminiSettings({ apiKey, enabled: apiKey !== "" && prev.enabled });
     saveGeminiApiKey(apiKey);
     if (apiKey === "") saveGeminiEnabled(false);
   };
   const onGeminiEnabledChange = (enabled: boolean) => {
-    setGeminiSettings((s) => ({ ...s, enabled }));
+    applyGeminiSettings({ ...geminiSettingsRef.current, enabled });
     saveGeminiEnabled(enabled);
   };
 
+  /**
+   * Gemini設定を更新する唯一の入口(セキュリティ修正)。state(画面表示用)と
+   * `geminiSettingsRef`(非同期ジョブが読む最新値)を同時に更新する。setStateの
+   * 関数アップデータではなくrefから次の値を計算するのは、refを再レンダーを待たず
+   * 同期的に確定させ、この直後に動くジョブ(同じtick内のpromise継続を含む)にも
+   * 確実に新しい設定を見せるため(設定を変更するのはこのハンドラ群だけなので、
+   * refの値は常にstateの最新値と一致する)。
+   *
+   * APIキーの値が変わった、または無効化された場合は、旧設定での送信許可を取り消す
+   * (`revokePendingGeminiSends`)。有効化・同じ値の再入力では取り消さない。
+   */
+  function applyGeminiSettings(next: GeminiSettings): void {
+    const prev = geminiSettingsRef.current;
+    geminiSettingsRef.current = next;
+    setGeminiSettings(next);
+    if (prev.apiKey !== next.apiKey || (prev.enabled && !next.enabled)) {
+      revokePendingGeminiSends();
+    }
+  }
+
+  /** 待機中・送信中のGemini送信をすべて取り消す。世代を進めてレーン上の待機中ジョブを
+   *  無効にし、送信中のfetch(および503再送待ち)をabortする。止められた行は
+   *  `runGeminiForRow`が通知なしで内蔵OCRへ引き継ぐ(行を`processing:true`のまま
+   *  固まらせない)。 */
+  function revokePendingGeminiSends(): void {
+    geminiEpochRef.current += 1;
+    for (const controller of geminiAbortControllersRef.current) controller.abort();
+    geminiAbortControllersRef.current.clear();
+  }
+
   // task-27セキュリティレビュー指摘(Medium): APIキーは平文でlocalStorageに残り続けるため
   // (無効化トグルはキー自体を消さない、既存の意図的な挙動)、利用者が能動的にキーを消去できる
-  // 導線を設ける。画面上のstateは即時クリアし、localStorageの削除も試行する。保存/削除の
-  // 失敗(プライベートブラウジング等)を無視する既存の方針(本ファイル上部の
-  // onGeminiApiKeyChange等と同じ)をここでも踏襲する: 失敗してもエラー表示はせず、
-  // 次回起動時にloadGeminiSettings()が改めてlocalStorageの実際の値を読み直すだけとする。
+  // 導線を設ける。画面上のstateは即時クリアし(待機中・送信中のGemini送信もここで止める)、
+  // その後にlocalStorageの削除を試行する。削除結果を待たずに画面側を先に止めるのは、
+  // 保存領域の成否に関わらず「この画面からはもう旧キーで送信しない」ことを保証するため。
+  // 他の設定変更(onGeminiApiKeyChange等)は保存失敗を黙って無視するが、この導線だけは
+  // 「キーを消す」こと自体が目的のため例外とする: 削除に失敗(プライベートブラウジング・
+  // ストレージ制限等)すると、画面上は消えたように見えるのにキーが保存領域へ残り、次回起動時に
+  // loadGeminiSettings()が読み直して復活してしまう。利用者が「消した」と誤認したまま
+  // 共有PC等を離れないよう、失敗時だけは明示的に知らせる(新しい月の保存失敗と同じくalert)。
   const onGeminiForgetKey = () => {
-    setGeminiSettings({ apiKey: "", enabled: false });
-    forgetGeminiSettings();
+    applyGeminiSettings({ apiKey: "", enabled: false });
+    if (!forgetGeminiSettings()) {
+      window.alert(
+        "この画面でのGemini利用は停止しましたが、保存済みのGemini設定(APIキーを含む)をこのブラウザから完全には削除できませんでした。ブラウザのサイトデータを削除してください。",
+      );
+    }
   };
 
   /** 6秒後に自動的に消える通知(Codexレビュー方針: 連続フォールバック時に画面を
@@ -449,23 +512,47 @@ export default function App() {
    * 世代管理(Codexレビュー指摘High): `jobId`がこの行の現在アクティブなjobでなければ
    * (キャンセル→再試行で内蔵OCRへ置き換わった等)、結果もフォールバックも適用しない。
    * `currentPendingRow`(processing:true)だけでは再試行後の行と区別できないため。
+   *
+   * 送信許可(セキュリティ修正): `epoch`は`chainGeminiJob`で登録した時点の世代。
+   * 実行開始時に「世代が変わっていない かつ 最新設定でGeminiが有効」でなければ送信せず、
+   * 送信中に取り消された場合も結果を使わずに、通知なしで内蔵OCRへ引き継ぐ。
+   * このクロージャは取り込み時点のレンダーのものなので、設定・APIキーは必ず
+   * `geminiSettingsRef`から読む(stateの`geminiSettings`は古い値のままでありうる)。
+   * 行が既にアクティブでない場合(削除・手修正・キャンセル)は従来どおり何もしない。
    */
-  const runGeminiForRow = async (id: string, file: File, jobId: string) => {
+  const runGeminiForRow = async (id: string, file: File, jobId: string, epoch: number) => {
     const currentGeminiRow = () => (activeJobRef.current.get(id) === jobId ? currentPendingRow(id) : undefined);
+    const isSendStillAllowed = () => geminiEpochRef.current === epoch && isGeminiActive(geminiSettingsRef.current);
     if (!currentGeminiRow()) return;
+
+    // 待機中に無効化・キー削除/変更された: 旧キーで送らず、内蔵OCR(端末内処理なので
+    // オプトアウトの意図に反しない)へ引き継ぐ。ユーザー自身の操作であり失敗ではない
+    // ため通知は出さない。`enqueueForRow`がこのGemini jobの登録を置き換える。
+    if (!isSendStillAllowed()) {
+      enqueueForRow(id, { file });
+      return;
+    }
 
     let thumbnailBlob: Blob | undefined;
     let previewBlob: Blob | undefined;
     let result: GeminiPhotoJobResult;
+    const controller = new AbortController();
+    geminiAbortControllersRef.current.add(controller);
     try {
-      result = await runGeminiPhotoJob(file, geminiSettings.apiKey, {
-        onThumbnail: (blob) => {
-          thumbnailBlob = blob;
+      result = await runGeminiPhotoJob(
+        file,
+        geminiSettingsRef.current.apiKey,
+        {
+          onThumbnail: (blob) => {
+            thumbnailBlob = blob;
+          },
+          onPreview: (blob) => {
+            previewBlob = blob;
+          },
         },
-        onPreview: (blob) => {
-          previewBlob = blob;
-        },
-      });
+        undefined, // 既定の依存(実Canvas・実fetch)を使う
+        controller.signal,
+      );
     } catch (err) {
       // runGeminiPhotoJob自体は内部で例外を握りつぶす設計だが、予期しない例外で
       // 行がprocessing:trueのまま固まるのを防ぐための最終防波堤(Codexレビュー方針、
@@ -473,9 +560,12 @@ export default function App() {
       console.error("Gemini photo job failed unexpectedly:", err);
       if (!currentGeminiRow()) return;
       invalidateJobForRow(id); // アクティブなGemini jobのみ解放する(直前で確認済み)
-      showGeminiFallbackNotice("http-error");
+      // 取り消し済みなら失敗の通知は出さない(下記の`aborted`と同じ扱い)。
+      if (isSendStillAllowed()) showGeminiFallbackNotice("http-error");
       enqueueForRow(id, { file });
       return;
+    } finally {
+      geminiAbortControllersRef.current.delete(controller);
     }
 
     const pendingRow = currentGeminiRow();
@@ -484,6 +574,19 @@ export default function App() {
     // 確認済みのため、新しいjobの登録を消すことはない(フォールバック時はenqueueForRowが
     // 新しいjobIdを登録し直す)。
     invalidateJobForRow(id);
+
+    // 送信中に取り消された(abortが間に合わず応答が届いた場合を含む)、または中断された:
+    // 結果は使わず、通知なしで内蔵OCRへ引き継ぐ。成功応答も捨てるのは、オプトアウト後に
+    // Gemini由来の値が一覧へ現れるとユーザーの操作と結果が食い違って見えるため
+    // (内蔵OCRで同じ写真を読み直すだけなので取りこぼしは無い)。デコード失敗
+    // (`load-error`)は内蔵OCRでも同じ結果になるだけなので、従来どおりfailed確定させる。
+    if (
+      result.kind !== "load-error" &&
+      (!isSendStillAllowed() || (result.kind === "fallback" && result.reason === "aborted"))
+    ) {
+      enqueueForRow(id, { file });
+      return;
+    }
 
     if (result.kind === "load-error") {
       // 再試行不能なfailureKind(unsupported-format/image-too-large/image-decodeは
@@ -552,10 +655,13 @@ export default function App() {
     const jobId = crypto.randomUUID();
     activeJobRef.current.set(id, jobId);
     jobRowRef.current.set(jobId, id);
+    // 登録時点の送信許可の世代を捕捉する(実行開始時に照合し、待機中に無効化・キー
+    // 削除/変更されていれば送信しない。`runGeminiForRow`参照)。
+    const epoch = geminiEpochRef.current;
     const previous = geminiLaneRef.current;
     const job = previous.then(
-      () => runGeminiForRow(id, file, jobId),
-      () => runGeminiForRow(id, file, jobId),
+      () => runGeminiForRow(id, file, jobId, epoch),
+      () => runGeminiForRow(id, file, jobId, epoch),
     );
     geminiLaneRef.current = job.then(
       () => undefined,
@@ -570,7 +676,8 @@ export default function App() {
     const geminiJobs: Array<{ id: string; file: File }> = [];
     // task-26: キー設定済み&有効時のみGemini経路を使う(未設定なら従来通り内蔵OCR)。
     // バッチ全体で1回だけ判定する(1枚ごとに設定が変わることはない)。
-    const useGemini = isGeminiActive(geminiSettings);
+    // 送信側(`runGeminiForRow`)と同じく最新設定のref基準で判定する。
+    const useGemini = isGeminiActive(geminiSettingsRef.current);
     const labelFor = nextReceiptLabel(state.rows);
     let offset = 1;
     for (const file of files) {

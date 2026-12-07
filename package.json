@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:spike": "tsc -b && vite build --mode spike",
     "lint": "oxlint",
     "preview": "vite preview"
   },
@@ -25,7 +26,7 @@
     "jsdom": "29.1.1",
     "oxlint": "1.75.0",
     "typescript": "6.0.3",
-    "vite": "8.1.5",
-    "vitest": "4.1.10"
+    "vite": "8.1.6",
+    "vitest": "4.1.12"
   }
 }

@@ -2,6 +2,8 @@
 <html lang="ja">
   <head>
     <meta charset="UTF-8" />
+    <!-- 検証用ページ。OCR全文・ファイル名をコピーできるため本番ビルド(`npm run build`)には
+         含めない。ビルドが必要な場合は`npm run build:spike`を使う(vite.config.ts参照)。 -->
     <!-- coi-serviceworkerでcross-origin isolationを付与しマルチスレッドWASMを有効化する。
          詳細はindex.html側の同種コメントを参照。 -->
     <script src="/coi-serviceworker.js"></script>

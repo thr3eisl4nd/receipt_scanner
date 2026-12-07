@@ -5,31 +5,41 @@ on:
 concurrency:
   group: pages
   cancel-in-progress: false
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+# 既定では何も許可せず、ジョブごとに必要最小限だけ付与する。
+# build は npm ci(依存のインストールスクリプト)・テスト・ビルドを実行するため、
+# Pages公開権限(pages: write)やOIDCトークン(id-token: write)を持たせない。
+permissions: {}
+# 各Actionはタグ(差し替え可能)ではなくコミットSHAに固定する。更新時は
+# `git ls-remote --tags https://github.com/<owner>/<repo>.git` でSHAを確認し、
+# 末尾コメントのバージョンと合わせて書き換える。
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - run: npx vitest run
       - run: npm run build
-      - uses: actions/upload-pages-artifact@v5
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: dist
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

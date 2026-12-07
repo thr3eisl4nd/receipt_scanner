@@ -4,7 +4,17 @@ spike-results/
 
 # Real photos with personal information - never commit
 IMG_*.jpeg
+IMG_*.jpg
+IMG_*.png
+IMG_*.heic
+IMG_*.HEIC
+IMG_*.JPG
+IMG_*.JPEG
 real-photos/
+
+# Environment files (may contain secrets such as API keys) - never commit
+.env
+.env.*
 
 # Logs
 logs

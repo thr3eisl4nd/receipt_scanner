@@ -654,3 +654,118 @@ describe("gemini/client: extractTotalsWithGemini(503リトライと本文受信�
     }
   });
 });
+
+// 呼び出し側(App.tsx)からの中断(Gemini連携の無効化・APIキー削除/変更)。
+// オプトアウト後に旧キーで新規送信を始めないこと、送信中のリクエストを止めること、
+// 中断はタイムアウト(`network`)と区別して`aborted`として返すことを確認する。
+describe("gemini/client: extractTotalsWithGemini(外部AbortSignalによる中断)", () => {
+  /** abortされるまで解決せず、abortされたらAbortErrorでrejectするfetch。 */
+  function hangingFetch() {
+    return vi.fn((_url: string, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+        });
+      });
+    });
+  }
+
+  test("呼び出し前に中断済み: fetchを呼ばずreason:abortedを返し、失敗ログも出さない", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const controller = new AbortController();
+      controller.abort();
+      const fetchImpl = vi.fn();
+      const result = await extractTotalsWithGemini("test-key", "BASE64", fetchImpl, controller.signal);
+      expect(result).toEqual({ ok: false, reason: "aborted" });
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  test("fetch中に中断: fetchへ渡したsignalがabortされ、reason:abortedを返す(タイマーを残さない)", async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const controller = new AbortController();
+      const fetchImpl = hangingFetch();
+      const resultPromise = extractTotalsWithGemini(
+        "test-key",
+        "BASE64",
+        fetchImpl as unknown as typeof fetch,
+        controller.signal,
+      );
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      const [, init] = fetchImpl.mock.calls[0] as [string, RequestInit];
+      expect((init.signal as AbortSignal).aborted).toBe(false);
+
+      controller.abort();
+      const result = await resultPromise;
+      expect(result).toEqual({ ok: false, reason: "aborted" });
+      expect((init.signal as AbortSignal).aborted).toBe(true);
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  test("外部signalを渡していても、タイムアウトは従来どおりreason:networkになる", async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const controller = new AbortController();
+      const fetchImpl = hangingFetch();
+      const resultPromise = extractTotalsWithGemini(
+        "test-key",
+        "BASE64",
+        fetchImpl as unknown as typeof fetch,
+        controller.signal,
+      );
+      await vi.advanceTimersByTimeAsync(20_000);
+      const result = await resultPromise;
+      expect(result).toMatchObject({ ok: false, reason: "network" });
+      expect(controller.signal.aborted).toBe(false);
+    } finally {
+      errorSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  test("503後の再送待機中に中断: 2回目のfetchを呼ばずreason:abortedを返す(タイマーを残さない)", async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const controller = new AbortController();
+      const fetchImpl = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse(503, { error: { status: "UNAVAILABLE" } })));
+      const resultPromise = extractTotalsWithGemini("test-key", "BASE64", fetchImpl, controller.signal);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+      controller.abort();
+      const result = await resultPromise;
+      expect(result).toEqual({ ok: false, reason: "aborted" });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  test("中断されなければ外部signalを渡しても従来どおり成功し、signalへのリスナーを残さない", async () => {
+    const controller = new AbortController();
+    const removeSpy = vi.spyOn(controller.signal, "removeEventListener");
+    const fetchImpl = vi.fn().mockResolvedValue(jsonResponse(200, bodyWithText(JSON.stringify([{ total: 800 }]))));
+    const result = await extractTotalsWithGemini("test-key", "BASE64", fetchImpl, controller.signal);
+    expect(result).toEqual({ ok: true, totals: [800] });
+    expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+  });
+});

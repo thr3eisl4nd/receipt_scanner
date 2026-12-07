@@ -101,18 +101,32 @@ function injectCsp(): Plugin {
   };
 }
 
-export default defineConfig({
+/**
+ * OCR検証スパイクページ(`spike.html`、Task 4)は既定の本番ビルドから除外する。
+ *
+ * スパイクページはOCR全文・ファイル名をJSONとしてコピーできる検証用UIであり、利用者向けの
+ * 機能ではない。検証期間中は実機(スマホ)から開くためにPagesへ公開していたが、検証が
+ * 終わった今も本番に残しておくと、個人情報を含み得るOCR結果を手軽に持ち出せる導線が
+ * 公開サイト上に常駐することになるため、既定の`vite build`(=`npm run build`、デプロイが
+ * 使うもの)では`index.html`のみをビルドする。
+ *
+ * 再検証が必要になった場合は`npm run build:spike`(`vite build --mode spike`)で
+ * スパイクページも含めてビルドできる(CSP注入等のプラグインは本番と同じく適用される)。
+ * `vite`(devサーバー)はrollupOptions.inputに依存せずルート直下のHTMLをそのまま配信するため、
+ * 開発時は従来どおり`/receipt_scanner/spike.html`を開ける。
+ */
+export default defineConfig(({ mode }) => ({
   plugins: [react(), dropUnusedOrtWasmAsset(), injectCsp()],
   base: "/receipt_scanner/",
   build: {
     rollupOptions: {
       input: {
         main: "index.html",
-        spike: "spike.html", // OCR検証スパイクページ(Task 4)
+        ...(mode === "spike" ? { spike: "spike.html" } : {}),
       },
     },
   },
   test: {
     environment: "jsdom",
   },
-});
+}));

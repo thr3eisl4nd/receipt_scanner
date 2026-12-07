@@ -42,7 +42,7 @@ export type GeminiPhotoJobDeps = {
   toThumbnailBlob: (src: HTMLCanvasElement) => Promise<Blob>;
   toPreviewBlob: (src: HTMLCanvasElement) => Promise<Blob>;
   canvasToJpegBase64: (canvas: HTMLCanvasElement) => string;
-  extractTotalsWithGemini: (apiKey: string, base64Jpeg: string) => Promise<GeminiExtractResult>;
+  extractTotalsWithGemini: (apiKey: string, base64Jpeg: string, signal?: AbortSignal) => Promise<GeminiExtractResult>;
 };
 
 const defaultDeps: GeminiPhotoJobDeps = {
@@ -50,7 +50,10 @@ const defaultDeps: GeminiPhotoJobDeps = {
   toThumbnailBlob: defaultToThumbnailBlob,
   toPreviewBlob: defaultToPreviewBlob,
   canvasToJpegBase64: defaultCanvasToJpegBase64,
-  extractTotalsWithGemini: defaultExtractTotalsWithGemini,
+  // client側の第3引数は`fetchImpl`(テスト用の差し替え口)のため、ここでは`undefined`を
+  // 渡して既定の`fetch`を使わせ、`signal`は第4引数へ渡す。
+  extractTotalsWithGemini: (apiKey, base64Jpeg, signal) =>
+    defaultExtractTotalsWithGemini(apiKey, base64Jpeg, undefined, signal),
 };
 
 export type GeminiPhotoJobCallbacks = {
@@ -72,13 +75,19 @@ export type GeminiPhotoJobResult =
  *   で同じFileを再デコードするため、フォールバックしても同じエラーになるだけで無意味)。
  * - `"success"`: `totals`(1レシート=1要素、順序どおり)でプレースホルダ行をN行へ展開する。
  *   結果は必ず`needs-review`として扱うこと(誤読を勝手に確定しない安全設計)。
- * - `"fallback"`: 内蔵OCRキューへ同じFileを渡し、ユーザーへ通知する。
+ * - `"fallback"`: 内蔵OCRキューへ同じFileを渡し、ユーザーへ通知する。ただし
+ *   `reason:"aborted"`(`signal`による中断=ユーザー自身がGemini連携を無効化・APIキーを
+ *   削除/変更した)は失敗ではないため、通知せずに内蔵OCRへ引き継ぐ。
+ *
+ * `signal`(省略可能)はGemini送信の中断用。`deps`より後ろに置くのは、既存の呼び出し
+ * (テストでの`deps`差し替え)の引数位置を変えないため。
  */
 export async function runGeminiPhotoJob(
   file: File,
   apiKey: string,
   callbacks: GeminiPhotoJobCallbacks,
   deps: GeminiPhotoJobDeps = defaultDeps,
+  signal?: AbortSignal,
 ): Promise<GeminiPhotoJobResult> {
   let canvas: HTMLCanvasElement;
   try {
@@ -112,7 +121,12 @@ export async function runGeminiPhotoJob(
       return { kind: "fallback", reason: "encode-error" };
     }
 
-    const result = await deps.extractTotalsWithGemini(apiKey, base64);
+    // 画像のデコード・サムネイル生成・エンコードは時間がかかりうるため、その間に
+    // 中断(オプトアウト)された場合は送信直前で止める(旧キーで新規送信を始めない)。
+    // client側でも送信前に確認するが、外部へ出る直前の境界であるここでも明示的に確認する。
+    if (signal?.aborted) return { kind: "fallback", reason: "aborted" };
+
+    const result = await deps.extractTotalsWithGemini(apiKey, base64, signal);
     if (!result.ok) {
       // 診断情報(status/detail)は存在する場合のみ引き継ぐ。
       const { reason, status, detail } = result;

@@ -15,6 +15,8 @@ import { MAX_YEN } from "../extract/normalize";
  *   応答速度・安定性を優先して選定)。命名は頻繁に更新される領域のため、この定数1箇所を
  *   変更するだけで済むようにしている。
  * - 503(高負荷による一時的な利用不可)のみ、1秒待って1回だけ再送する。
+ * - 呼び出し側(App.tsx)は`AbortSignal`で外部から中断できる(Gemini連携の無効化・
+ *   APIキー削除/変更時に、旧キーでの送信を即座に止めるため)。
  */
 
 /**
@@ -135,7 +137,10 @@ export function parseGeminiResponseBody(body: unknown): number[] | null {
 }
 
 export type GeminiExtractSuccess = { ok: true; totals: number[] };
-export type GeminiExtractFailureReason = "network" | "rate-limit" | "http-error" | "parse-error";
+/** `aborted`は呼び出し側が渡した`AbortSignal`による中断(=ユーザー自身がGemini連携を
+ *  無効化・APIキーを削除/変更した)。自前のタイムアウトによる中断(`network`)とは区別する
+ *  (前者は失敗ではないため、呼び出し側はフォールバック通知を出さない)。 */
+export type GeminiExtractFailureReason = "network" | "rate-limit" | "http-error" | "parse-error" | "aborted";
 /** `status`/`detail`は原因調査用の診断情報(HTTPステータス、Googleエラーbody等の要約)。
  *  APIキーは決して含めない。 */
 export type GeminiExtractFailure = {
@@ -210,6 +215,33 @@ function fail(reason: GeminiExtractFailureReason, status?: number, detail?: stri
   return result;
 }
 
+/** 外部`AbortSignal`による中断の結果。ユーザー自身の操作(無効化・キー削除/変更)による
+ *  中止であり失敗ではないため、`fail`と違い`console.error`の失敗ログは出さない。 */
+function aborted(): GeminiExtractFailure {
+  return { ok: false, reason: "aborted" };
+}
+
+/** `ms`ミリ秒待つ。待機中に`signal`が中断されたら、タイマーを解除して即座にfalseで解決する
+ *  (503再送待ちの間にオプトアウトされた場合、1秒待ってから再送する、という事故を防ぐ)。
+ *  満了時はtrue。リスナー・タイマーはどちらの経路でも残さない。 */
+function waitUnlessAborted(ms: number, signal: AbortSignal | undefined): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    if (signal?.aborted) {
+      resolve(false);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timeoutId);
+      resolve(false);
+    };
+    const timeoutId = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /**
  * Gemini APIへ画像(Base64 JPEG)+プロンプトを送り、レシートごとの合計金額を取得する。
  * `fetchImpl`はテスト時に差し替え可能(既存`OcrQueueDeps`と同じ依存注入の考え方)。
@@ -219,11 +251,17 @@ function fail(reason: GeminiExtractFailureReason, status?: number, detail?: stri
  * - `rate-limit`: HTTP 429(無料枠のレート制限)。
  * - `http-error`: それ以外の非2xx(APIキー不正・モデル利用不可・サーバエラー等)。
  * - `parse-error`: 200だがレスポンスの解釈に失敗、または合計を1件も抽出できなかった。
+ * - `aborted`: 呼び出し側の`signal`で中断された(失敗ログは出さない)。
  *
  * HTTP 503(高負荷による一時的な利用不可)のみ、`RETRY_DELAY_MS`待って同一リクエストを
  * 1回だけ再送し、その結果をそのまま返す。再送は独自の20秒タイムアウトを持つため、
  * 最悪ケースは約41秒(20秒+1秒+20秒)。直列化レーン側はこれを許容する。
  * 429・503以外の5xx・通信失敗・タイムアウトは再送しない。
+ *
+ * `signal`(省略可能)が中断されたら、その時点以降は新しいリクエストを一切送らない:
+ * 送信前・503後の待機中・再送前のいずれでも確認し、送信中のfetch(本文の読み取りを
+ * 含む)も中断する。セキュリティ上の要件(ユーザーがGemini連携を無効化・APIキーを削除/
+ * 変更した後に、待機中の写真が旧キーでGoogleへ送られ続けてはならない)のため。
  *
  * いずれの失敗も例外を投げず`{ok:false}`を返す(呼び出し側が確実にフォールバックできる
  * ようにするため。Codexレビュー方針: 呼び出し側でのtry/catch漏れによる「processing:true
@@ -233,27 +271,39 @@ export async function extractTotalsWithGemini(
   apiKey: string,
   base64Jpeg: string,
   fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<GeminiExtractResult> {
-  const first = await attemptOnce(apiKey, base64Jpeg, fetchImpl);
+  if (signal?.aborted) return aborted();
+  const first = await attemptOnce(apiKey, base64Jpeg, fetchImpl, signal);
   if (first.ok || first.reason !== "http-error" || first.status !== 503) return first;
 
   console.warn(`Gemini request got 503, retrying once after ${RETRY_DELAY_MS}ms`);
-  await new Promise<void>((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
-  return attemptOnce(apiKey, base64Jpeg, fetchImpl);
+  if (!(await waitUnlessAborted(RETRY_DELAY_MS, signal))) return aborted();
+  return attemptOnce(apiKey, base64Jpeg, fetchImpl, signal);
 }
 
-/** 1回分のリクエスト(独自の`AbortController`・タイムアウトを持つ)。例外を投げない。 */
+/** 1回分のリクエスト(独自の`AbortController`・タイムアウトを持つ)。例外を投げない。
+ *  外部`signal`が中断済みならfetchを呼ばず`aborted`を返す。 */
 async function attemptOnce(
   apiKey: string,
   base64Jpeg: string,
   fetchImpl: typeof fetch,
+  signal: AbortSignal | undefined,
 ): Promise<GeminiExtractResult> {
+  if (signal?.aborted) return aborted();
+
   // タイムアウト(Codexレビュー指摘Important#1): `AbortController`で一定時間後に
   // 確実にfetchを中断する。中断による例外も他のネットワーク例外と同様`network`扱いに
   // する(呼び出し側は原因の細分を必要としない。いずれも同じフォールバック経路)。
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   const timeoutDetail = `タイムアウト(${REQUEST_TIMEOUT_MS / 1000}秒)`;
+  // 外部signalの中断をタイムアウト用コントローラへ伝播させ、fetchへは1本のsignalだけを
+  // 渡す(`AbortSignal.any`はjsdom・古いSafariでの対応が不確かなため使わない)。
+  // どちらで中断されたかは、各失敗経路で`signal.aborted`を先に見て区別する
+  // (外部中断なら`aborted`、そうでなければ従来どおりタイムアウト=`network`等)。
+  const onExternalAbort = () => controller.abort();
+  signal?.addEventListener("abort", onExternalAbort, { once: true });
 
   // タイムアウトはfetchだけでなく本文の読み取りまで覆う(レビュー指摘: ヘッダ受信後に
   // 本文が届かず停止するとPromiseが永久に未解決となり、Geminiレーンが進まなくなる)。
@@ -267,6 +317,7 @@ async function attemptOnce(
         signal: controller.signal,
       });
     } catch (err) {
+      if (signal?.aborted) return aborted();
       // 自前のタイムアウトによる中断か、それ以外の通信エラーかを区別して記録する。
       const detail = controller.signal.aborted
         ? timeoutDetail
@@ -276,6 +327,7 @@ async function attemptOnce(
 
     if (!response.ok) {
       const raw = await readErrorDetail(response);
+      if (signal?.aborted) return aborted();
       // readErrorDetailは読み取り失敗を握りつぶすため、中断されたかはここで判定する。
       const detail = controller.signal.aborted ? "エラー本文の受信がタイムアウトしました" : toDetail(raw, apiKey);
       return fail(response.status === 429 ? "rate-limit" : "http-error", response.status, detail);
@@ -285,6 +337,7 @@ async function attemptOnce(
     try {
       body = await response.json();
     } catch {
+      if (signal?.aborted) return aborted();
       if (controller.signal.aborted) return fail("network", response.status, timeoutDetail);
       console.error(`Gemini request failed: reason=parse-error status=${response.status} detail=レスポンスがJSONではありません`);
       return { ok: false, reason: "parse-error" };
@@ -299,5 +352,6 @@ async function attemptOnce(
     return { ok: true, totals };
   } finally {
     clearTimeout(timeoutId);
+    signal?.removeEventListener("abort", onExternalAbort);
   }
 }
